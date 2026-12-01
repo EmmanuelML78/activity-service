@@ -1,0 +1,6 @@
+/mvnw text eol=lf
+*.cmd text eol=crlf
+# Shell scripts run inside Linux containers. With CRLF the shebang points to an
+# interpreter named "/bin/sh<CR>", which fails with "No such file or directory",
+# so keep them LF even on Windows checkouts.
+*.sh text eol=lf

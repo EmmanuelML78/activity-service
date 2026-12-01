@@ -1,0 +1,11 @@
+# Local development against wallet-api's compose stack ("docker compose --profile aws up -d"
+# in wallet-api). Never use these values in a shared environment.
+activity:
+  security:
+    jwt:
+      # Same development secret as wallet-api's "local" profile.
+      secret: local-development-secret-change-me-0123456789
+  sqs:
+    queue-url: http://localhost:4566/000000000000/wallet-activity
+    region: us-east-1
+    endpoint: http://localhost:4566

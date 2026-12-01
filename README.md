@@ -1,0 +1,218 @@
+# Activity Service
+
+A **reactive** read model of wallet activity, built in **Java 25 + Spring
+WebFlux**. It consumes the events that [wallet-api](https://github.com/EmmanuelML78/wallet-api)
+publishes to **Amazon EventBridge**, reads them from an **SQS** queue, and serves
+each user their own activity feed, both as a list and **live over Server-Sent Events**.
+
+![Java](https://img.shields.io/badge/Java-25_LTS-orange)
+![Spring Boot](https://img.shields.io/badge/Spring_Boot-4.2_WebFlux-6DB33F)
+![AWS](https://img.shields.io/badge/AWS-EventBridge_%2B_SQS-FF9900)
+![License](https://img.shields.io/badge/license-MIT-blue)
+
+**Highlights**
+
+- Non-blocking from end to end: Netty, Reactor, and the AWS SDK's async SQS client.
+- At-least-once consumption made safe: entries have ids derived from the event, so redeliveries are dropped.
+- A message is deleted only after it is recorded; failures go back to the queue and end in a dead-letter queue.
+- Users only ever see their own activity: the owner comes from the JWT, never from the URL.
+- Hexagonal architecture enforced by ArchUnit, tested against SQS on LocalStack.
+
+---
+
+## How it fits
+
+```mermaid
+flowchart LR
+    subgraph WA["wallet-api"]
+        UC["Deposit / transfer<br/>use case"] --> OB[(outbox_events)]
+        OB --> RL["Outbox relay"]
+    end
+    RL -- PutEvents --> EB[[EventBridge bus<br/>wallet-events]]
+    EB -- "rule: source = wallet-api" --> Q[[SQS queue<br/>wallet-activity]]
+    Q -- "long polling" --> AS
+    subgraph AS["activity-service"]
+        L["SQS listener"] --> R["Record activity"] --> M[(Read model)]
+        R --> F["Live feed"]
+    end
+    U(("User")) -- "GET /api/activity<br/>GET /api/activity/stream (SSE)" --> AS
+```
+
+The two services share **no code and no database**. They agree only on the JSON
+of the events and on the JWT that wallet-api issues.
+
+## Quick path
+
+You need **JDK 25** and **Docker**. Run wallet-api with its event pipeline first
+(from the wallet-api folder):
+
+```bash
+docker compose --profile aws up -d            # PostgreSQL + LocalStack (bus, queue, rule)
+OUTBOX_RELAY_ENABLED=true AWS_ENDPOINT_URL=http://localhost:4566 AWS_REGION=us-east-1 \
+  AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
+```
+
+Then this service (the `local` profile points at that LocalStack and uses the same development JWT secret):
+
+```bash
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
+```
+
+Get a token from wallet-api (`POST /api/auth/token`), make a deposit or a transfer there, then:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" localhost:8081/api/activity          # latest entries
+curl -N -H "Authorization: Bearer $TOKEN" localhost:8081/api/activity/stream # live, keep it open
+```
+
+Docs: **http://localhost:8081/swagger-ui.html**. All tests: `./mvnw verify` (needs Docker).
+On Windows use `mvnw.cmd`.
+
+## API
+
+| Endpoint | Returns |
+|----------|---------|
+| `GET /api/activity?limit=20` | The caller's latest entries, newest first (`limit` 1–100) |
+| `GET /api/activity/stream` | `text/event-stream`: one `activity` event per new entry, plus heartbeat comments |
+
+Each entry:
+
+```json
+{
+  "id": "1f63cc59-...:received",
+  "type": "TRANSFER_RECEIVED",
+  "walletId": "667bdad6-...",
+  "amount": 12500.75,
+  "currency": "COP",
+  "counterpartyWalletId": "13bab970-...",
+  "referenceId": "8407af79-...",
+  "occurredAt": "2026-12-01T19:13:49.145959300Z"
+}
+```
+
+`type` is `DEPOSIT`, `TRANSFER_SENT` or `TRANSFER_RECEIVED`. A transfer produces
+one entry for the sender and one for the receiver. Errors use
+[RFC 9457 Problem Details](https://www.rfc-editor.org/rfc/rfc9457); a missing or
+invalid token gets `401`.
+
+---
+
+## Architecture
+
+Same layout as wallet-api: hexagonal, organized by feature.
+
+```
+src/main/java/io/github/emmanuelml78/activityservice
+├── activity/                  ← feature: activity feeds
+│   ├── domain/                  ActivityEntry, WalletEvent (MoneyDeposited, MoneyTransferred)
+│   ├── application/
+│   │   ├── port/in/             RecordActivityUseCase, ActivityQueries
+│   │   ├── port/out/            ActivityRepository, ActivityFeed
+│   │   └── service/             use case implementations
+│   └── infrastructure/
+│       ├── messaging/           SQS listener + EventBridge envelope parser
+│       ├── persistence/         read model (in memory for now)
+│       ├── stream/              live feed (Reactor sink)
+│       ├── web/                 REST + SSE controller
+│       └── config/              wiring
+└── shared/                    ← JWT validation, OpenAPI
+```
+
+## Decisions and trade-offs
+
+**Why reactive here, and not in wallet-api.** This service mostly *waits*: on
+SQS long polling and on open SSE connections that may sit idle for minutes.
+With WebFlux a few event-loop threads hold thousands of those connections. wallet-api
+is the opposite: short transactional requests on JDBC/JPA, which are blocking,
+so Spring MVC with virtual threads is the simpler and equally scalable choice.
+Picking the model per workload is the point.
+
+**Reactor types in the application layer.** Use cases return `Mono`/`Flux`. That
+is a dependency on Reactor, a library, but not on Spring or AWS (ArchUnit checks
+both). In a reactive core, `Mono` is how you say "asynchronous result"; wrapping
+it in a home-made type would add code without removing the dependency. The domain
+itself stays plain Java with no Reactor.
+
+**At-least-once in, exactly-once effect.** EventBridge, SQS and wallet-api's
+outbox can all deliver an event more than once. Each activity entry gets an id
+derived from the event id (`<eventId>`, or `<eventId>:sent` / `:received`), and
+the repository stores it only if absent, atomically. A duplicate is recognised,
+not stored, and not pushed to live streams.
+
+**Delete after processing, never before.** The listener deletes a message only
+after its entries are recorded. If processing fails, the message becomes visible
+again after the visibility timeout and is retried; a queue redrive policy
+(configured on the queue) moves it to a dead-letter queue after a few attempts.
+Unknown event types are deleted and ignored, so wallet-api can add events without
+breaking this consumer. Known types with missing fields fail and end in the DLQ.
+
+**Our own model of their contract.** The events are parsed into this service's
+own `MoneyDeposited` / `MoneyTransferred` records, not a shared library. Sharing
+classes would couple the release cycles of both services; agreeing on the JSON
+does not.
+
+**The owner comes from the token.** There is no user or wallet id in the URL, so
+there is nothing to tamper with: the feed belongs to the JWT subject. That is why
+wallet-api's events carry `ownerId` / `sourceOwnerId` / `targetOwnerId`.
+
+**Shared HS256 secret (known limitation).** Tokens are verified with the same
+HMAC secret and issuer that wallet-api signs with. With two services, every
+verifier can also *mint* tokens. The next step is asymmetric keys: wallet-api
+signs with a private key and publishes a JWKS, and this service only holds the
+public key.
+
+**In-memory read model (for now).** Lost on restart and not shared between
+replicas. It sits behind `ActivityRepository`, so DynamoDB (the planned store)
+replaces it without touching the use cases. Because the model is rebuilt from
+events, a new store can be filled by replaying them.
+
+**Live feed is per instance.** The SSE stream only sees events consumed by the
+instance the user is connected to. With several replicas on one queue, a user
+on replica A misses events that replica B consumed. A shared fan-out (an SNS topic
+with a queue per replica, or Redis pub/sub) would fix it. Slow SSE clients get
+best-effort delivery: they miss entries instead of slowing everyone down, and a
+heartbeat comment every 15 s keeps proxies from closing idle connections.
+
+**LocalStack pinned to 4.14.0.** Newer images require an account token since
+March 2026; 4.14.0 is the last one that runs without it. It is only used in tests
+and local runs.
+
+---
+
+## Testing
+
+| Level        | What                                                         | Tools                     |
+|--------------|--------------------------------------------------------------|---------------------------|
+| Domain       | Events become the right entries; ids derived from the event  | JUnit 5, AssertJ          |
+| Use cases    | Idempotent recording, newest-first queries, per-user isolation | Reactor `StepVerifier`, in-memory ports |
+| Parsing      | EventBridge envelope, unknown types ignored, malformed rejected | JUnit 5                |
+| Architecture | Domain is plain Java; application is free of Spring/AWS/Jackson | ArchUnit               |
+| Integration  | SQS → feed, duplicates, messages deleted, SSE, JWT checks, validation | Testcontainers LocalStack, WebTestClient |
+
+```bash
+./mvnw test     # fast: unit + architecture tests (no Docker)
+./mvnw verify   # everything, including *IT integration tests (needs Docker)
+```
+
+## Configuration
+
+| Variable             | Default        | Notes |
+|----------------------|----------------|-------|
+| `JWT_SECRET`         | none (required) | Same secret wallet-api signs with; at least 32 characters |
+| `JWT_ISSUER`         | `wallet-api`   | Expected `iss` claim |
+| `ACTIVITY_QUEUE_URL` | none (required) | SQS queue subscribed to wallet-api's bus |
+| `AWS_REGION`, `AWS_ENDPOINT_URL` | SDK defaults | Set the endpoint only for an emulator such as LocalStack |
+
+AWS credentials come from the SDK's default chain (environment, profile, or an
+IAM role); they are never part of the application config. Health probes:
+`/actuator/health/liveness` and `/actuator/health/readiness`.
+
+## Tech stack
+
+Java 25 · Spring Boot 4.2 (WebFlux, Security, Validation, Actuator) · Project
+Reactor · AWS SDK v2 (async SQS) · springdoc-openapi · JUnit 5 · AssertJ ·
+ArchUnit · Awaitility · Testcontainers (LocalStack) · Docker · GitHub Actions
+
+## License
+
+[MIT](LICENSE)

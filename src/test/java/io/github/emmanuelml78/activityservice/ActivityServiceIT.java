@@ -1,0 +1,228 @@
+package io.github.emmanuelml78.activityservice;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+
+import com.nimbusds.jose.jwk.source.ImmutableSecret;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.http.MediaType;
+import org.springframework.http.codec.ServerSentEvent;
+import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
+import org.springframework.security.oauth2.jwt.JwsHeader;
+import org.springframework.security.oauth2.jwt.JwtClaimsSet;
+import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
+import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.reactive.server.WebTestClient;
+import org.testcontainers.localstack.LocalStackContainer;
+import org.testcontainers.utility.DockerImageName;
+import reactor.core.publisher.Flux;
+import reactor.test.StepVerifier;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.QueueAttributeName;
+
+/**
+ * The whole service against SQS on LocalStack: messages shaped exactly like the
+ * ones EventBridge delivers from wallet-api go in, and the HTTP API is checked
+ * with real JWTs.
+ *
+ * <p>LocalStack is pinned to 4.14.0, the last image that runs without an account token.
+ */
+@SpringBootTest(
+        webEnvironment = WebEnvironment.RANDOM_PORT,
+        properties = {
+                "activity.security.jwt.secret=" + ActivityServiceIT.SECRET,
+                "activity.sqs.wait-time=1s"
+        })
+class ActivityServiceIT {
+
+    static final String SECRET = "integration-test-secret-0123456789abcdef";
+
+    private static final LocalStackContainer LOCALSTACK =
+            new LocalStackContainer(DockerImageName.parse("localstack/localstack:4.14.0")).withServices("sqs");
+
+    private static final SqsClient SQS;
+    private static final String QUEUE_URL;
+
+    static {
+        LOCALSTACK.start();
+        SQS = SqsClient.builder()
+                .endpointOverride(LOCALSTACK.getEndpoint())
+                .region(Region.of(LOCALSTACK.getRegion()))
+                .credentialsProvider(StaticCredentialsProvider.create(
+                        AwsBasicCredentials.create(LOCALSTACK.getAccessKey(), LOCALSTACK.getSecretKey())))
+                .build();
+        QUEUE_URL = SQS.createQueue(b -> b.queueName("wallet-activity")).queueUrl();
+    }
+
+    @DynamicPropertySource
+    static void sqs(DynamicPropertyRegistry registry) {
+        // The SDK's default credentials chain reads these system properties first.
+        System.setProperty("aws.accessKeyId", LOCALSTACK.getAccessKey());
+        System.setProperty("aws.secretAccessKey", LOCALSTACK.getSecretKey());
+        registry.add("activity.sqs.queue-url", () -> QUEUE_URL);
+        registry.add("activity.sqs.region", LOCALSTACK::getRegion);
+        registry.add("activity.sqs.endpoint", () -> LOCALSTACK.getEndpoint().toString());
+    }
+
+    @LocalServerPort
+    int port;
+
+    WebTestClient http;
+
+    private final UUID alice = UUID.randomUUID();
+    private final UUID bob = UUID.randomUUID();
+
+    @BeforeEach
+    void setUp() {
+        http = WebTestClient.bindToServer().baseUrl("http://localhost:" + port)
+                .responseTimeout(Duration.ofSeconds(20)).build();
+    }
+
+    @Test
+    void consumesWalletEventsIntoEachUsersFeed() {
+        UUID aliceWallet = UUID.randomUUID();
+        UUID bobWallet = UUID.randomUUID();
+        send(deposit(UUID.randomUUID(), aliceWallet, alice, "1000.00", "2026-12-01T10:00:00Z"));
+        send(transfer(UUID.randomUUID(), aliceWallet, bobWallet, alice, bob, "250.50", "2026-12-01T11:00:00Z"));
+
+        await().atMost(Duration.ofSeconds(15)).until(() -> activityOf(alice).size() == 2);
+
+        assertThat(activityOf(alice)).satisfiesExactly(
+                sent -> {
+                    assertThat(sent).containsEntry("type", "TRANSFER_SENT")
+                            .containsEntry("counterpartyWalletId", bobWallet.toString())
+                            .containsEntry("currency", "COP");
+                    assertThat(sent.get("amount").toString()).isEqualTo("250.5");
+                },
+                deposit -> assertThat(deposit).containsEntry("type", "DEPOSIT")
+                        .containsEntry("walletId", aliceWallet.toString()));
+        assertThat(activityOf(bob)).singleElement().satisfies(received -> assertThat(received)
+                .containsEntry("type", "TRANSFER_RECEIVED")
+                .containsEntry("counterpartyWalletId", aliceWallet.toString()));
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(messagesLeftInQueue()).isZero());
+    }
+
+    @Test
+    void aRedeliveredEventAppearsOnce() {
+        String event = deposit(UUID.randomUUID(), UUID.randomUUID(), alice, "10.00", "2026-12-01T10:00:00Z");
+        send(event);
+        send(event);
+
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(messagesLeftInQueue()).isZero());
+
+        assertThat(activityOf(alice)).hasSize(1);
+    }
+
+    @Test
+    void streamsNewActivityAsServerSentEvents() {
+        Flux<ServerSentEvent<String>> stream = http.get().uri("/api/activity/stream")
+                .header("Authorization", "Bearer " + tokenFor(alice, SECRET, "wallet-api"))
+                .accept(MediaType.TEXT_EVENT_STREAM)
+                .exchange()
+                .expectStatus().isOk()
+                .returnResult(new ParameterizedTypeReference<ServerSentEvent<String>>() { })
+                .getResponseBody();
+
+        StepVerifier.create(stream)
+                .expectNextMatches(event -> "connected".equals(event.comment()))
+                .then(() -> send(deposit(UUID.randomUUID(), UUID.randomUUID(), alice, "77.00", "2026-12-01T10:00:00Z")))
+                .expectNextMatches(event -> "activity".equals(event.event())
+                        && event.data() != null && event.data().contains("\"type\":\"DEPOSIT\""))
+                .thenCancel()
+                .verify(Duration.ofSeconds(20));
+    }
+
+    @Test
+    void requiresAValidTokenFromWalletApi() {
+        http.get().uri("/api/activity").exchange().expectStatus().isUnauthorized();
+        http.get().uri("/api/activity")
+                .header("Authorization", "Bearer " + tokenFor(alice, "some-other-secret-0123456789abcdefgh", "wallet-api"))
+                .exchange().expectStatus().isUnauthorized();
+        http.get().uri("/api/activity")
+                .header("Authorization", "Bearer " + tokenFor(alice, SECRET, "someone-else"))
+                .exchange().expectStatus().isUnauthorized();
+    }
+
+    @Test
+    void rejectsALimitOutOfRange() {
+        http.get().uri("/api/activity?limit=500")
+                .header("Authorization", "Bearer " + tokenFor(alice, SECRET, "wallet-api"))
+                .exchange()
+                .expectStatus().isBadRequest()
+                .expectHeader().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON);
+    }
+
+    // --- helpers -----------------------------------------------------------------------------
+
+    private List<Map<String, Object>> activityOf(UUID owner) {
+        return http.get().uri("/api/activity")
+                .header("Authorization", "Bearer " + tokenFor(owner, SECRET, "wallet-api"))
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody(new ParameterizedTypeReference<List<Map<String, Object>>>() { })
+                .returnResult()
+                .getResponseBody();
+    }
+
+    private static void send(String body) {
+        SQS.sendMessage(b -> b.queueUrl(QUEUE_URL).messageBody(body));
+    }
+
+    private static int messagesLeftInQueue() {
+        Map<QueueAttributeName, String> attributes = SQS.getQueueAttributes(b -> b.queueUrl(QUEUE_URL).attributeNames(
+                QueueAttributeName.APPROXIMATE_NUMBER_OF_MESSAGES,
+                QueueAttributeName.APPROXIMATE_NUMBER_OF_MESSAGES_NOT_VISIBLE)).attributes();
+        return Integer.parseInt(attributes.get(QueueAttributeName.APPROXIMATE_NUMBER_OF_MESSAGES))
+                + Integer.parseInt(attributes.get(QueueAttributeName.APPROXIMATE_NUMBER_OF_MESSAGES_NOT_VISIBLE));
+    }
+
+    /** Signs a token the way wallet-api does: HS256, issuer and the user id as subject. */
+    private static String tokenFor(UUID userId, String secret, String issuer) {
+        NimbusJwtEncoder encoder = new NimbusJwtEncoder(new ImmutableSecret<>(secret.getBytes(StandardCharsets.UTF_8)));
+        Instant now = Instant.now();
+        JwtClaimsSet claims = JwtClaimsSet.builder().issuer(issuer).issuedAt(now).expiresAt(now.plusSeconds(300))
+                .subject(userId.toString()).build();
+        return encoder.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(), claims))
+                .getTokenValue();
+    }
+
+    /** The JSON EventBridge puts in the queue for a wallet-api MoneyDeposited event. */
+    private static String deposit(UUID eventId, UUID walletId, UUID ownerId, String amount, String at) {
+        return envelope("MoneyDeposited", """
+                {"eventId":"%s","eventType":"MoneyDeposited","occurredAt":"%s","depositId":"%s",
+                 "walletId":"%s","ownerId":"%s","amount":"%s","currency":"COP"}"""
+                .formatted(eventId, at, UUID.randomUUID(), walletId, ownerId, amount));
+    }
+
+    private static String transfer(UUID eventId, UUID source, UUID target, UUID sourceOwner, UUID targetOwner,
+                                   String amount, String at) {
+        return envelope("MoneyTransferred", """
+                {"eventId":"%s","eventType":"MoneyTransferred","occurredAt":"%s","transferId":"%s",
+                 "sourceWalletId":"%s","targetWalletId":"%s","sourceOwnerId":"%s","targetOwnerId":"%s",
+                 "amount":"%s","currency":"COP"}"""
+                .formatted(eventId, at, UUID.randomUUID(), source, target, sourceOwner, targetOwner, amount));
+    }
+
+    private static String envelope(String detailType, String detail) {
+        return """
+                {"version":"0","id":"%s","detail-type":"%s","source":"wallet-api","account":"000000000000",
+                 "time":"2026-12-01T10:00:00Z","region":"us-east-1","resources":[],"detail":%s}"""
+                .formatted(UUID.randomUUID(), detailType, detail);
+    }
+}

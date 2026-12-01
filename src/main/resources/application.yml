@@ -1,0 +1,39 @@
+server:
+  # 8081 so it can run next to wallet-api (8080) on the same machine.
+  port: 8081
+
+spring:
+  application:
+    name: activity-service
+  webflux:
+    problemdetails:
+      enabled: true
+
+activity:
+  security:
+    jwt:
+      # Required. Must be the same secret wallet-api signs its tokens with.
+      secret: ${JWT_SECRET:}
+      issuer: ${JWT_ISSUER:wallet-api}
+  sqs:
+    listener-enabled: true
+    # Required. The queue that receives wallet-api's events from EventBridge.
+    queue-url: ${ACTIVITY_QUEUE_URL:}
+    # Optional. Empty means the AWS SDK defaults (AWS_REGION, real endpoints).
+    region: ${AWS_REGION:}
+    endpoint: ${AWS_ENDPOINT_URL:}
+    wait-time: 20s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html

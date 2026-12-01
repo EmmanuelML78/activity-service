@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      # Unit tests, ArchUnit rules, then Testcontainers integration tests
+      # (GitHub-hosted Ubuntu runners ship with Docker).
+      - name: Build and test
+        run: ./mvnw -B verify
+
+      - name: Build Docker image
+        run: docker build -t activity-service:ci .
