@@ -5,7 +5,10 @@ activity:
     jwt:
       # Same development secret as wallet-api's "local" profile.
       secret: local-development-secret-change-me-0123456789
-  sqs:
-    queue-url: http://localhost:4566/000000000000/wallet-activity
+  aws:
     region: us-east-1
     endpoint: http://localhost:4566
+  sqs:
+    queue-url: http://localhost:4566/000000000000/wallet-activity
+  dynamodb:
+    create-table: true

@@ -2,18 +2,20 @@
 
 A **reactive** read model of wallet activity, built in **Java 25 + Spring
 WebFlux**. It consumes the events that [wallet-api](https://github.com/EmmanuelML78/wallet-api)
-publishes to **Amazon EventBridge**, reads them from an **SQS** queue, and serves
+publishes to **Amazon EventBridge**, reads them from an **SQS** queue, stores them
+in **DynamoDB**, and serves
 each user their own activity feed, both as a list and **live over Server-Sent Events**.
 
 ![Java](https://img.shields.io/badge/Java-25_LTS-orange)
 ![Spring Boot](https://img.shields.io/badge/Spring_Boot-4.2_WebFlux-6DB33F)
-![AWS](https://img.shields.io/badge/AWS-EventBridge_%2B_SQS-FF9900)
+![AWS](https://img.shields.io/badge/AWS-EventBridge_%2B_SQS_%2B_DynamoDB-FF9900)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 **Highlights**
 
 - Non-blocking from end to end: Netty, Reactor, and the AWS SDK's async SQS client.
-- At-least-once consumption made safe: entries have ids derived from the event, so redeliveries are dropped.
+- At-least-once consumption made safe: entries have ids derived from the event, and a DynamoDB conditional write drops redeliveries atomically.
+- DynamoDB table designed for its one access pattern: a user's feed, newest first, in a single `Query`.
 - A message is deleted only after it is recorded; failures go back to the queue and end in a dead-letter queue.
 - Users only ever see their own activity: the owner comes from the JWT, never from the URL.
 - Hexagonal architecture enforced by ArchUnit, tested against SQS on LocalStack.
@@ -32,7 +34,7 @@ flowchart LR
     EB -- "rule: source = wallet-api" --> Q[[SQS queue<br/>wallet-activity]]
     Q -- "long polling" --> AS
     subgraph AS["activity-service"]
-        L["SQS listener"] --> R["Record activity"] --> M[(Read model)]
+        L["SQS listener"] --> R["Record activity"] --> M[(DynamoDB<br/>wallet-activity)]
         R --> F["Live feed"]
     end
     U(("User")) -- "GET /api/activity<br/>GET /api/activity/stream (SSE)" --> AS
@@ -47,12 +49,13 @@ You need **JDK 25** and **Docker**. Run wallet-api with its event pipeline first
 (from the wallet-api folder):
 
 ```bash
-docker compose --profile aws up -d            # PostgreSQL + LocalStack (bus, queue, rule)
+docker compose --profile aws up -d            # PostgreSQL + LocalStack (EventBridge, SQS, DynamoDB)
 OUTBOX_RELAY_ENABLED=true AWS_ENDPOINT_URL=http://localhost:4566 AWS_REGION=us-east-1 \
   AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
 ```
 
-Then this service (the `local` profile points at that LocalStack and uses the same development JWT secret):
+Then this service. The `local` profile points at that LocalStack, creates the
+DynamoDB table if it is missing, and uses the same development JWT secret:
 
 ```bash
 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
@@ -111,7 +114,7 @@ src/main/java/io/github/emmanuelml78/activityservice
 │   │   └── service/             use case implementations
 │   └── infrastructure/
 │       ├── messaging/           SQS listener + EventBridge envelope parser
-│       ├── persistence/         read model (in memory for now)
+│       ├── persistence/         DynamoDB read model (table layout, adapter)
 │       ├── stream/              live feed (Reactor sink)
 │       ├── web/                 REST + SSE controller
 │       └── config/              wiring
@@ -161,10 +164,27 @@ verifier can also *mint* tokens. The next step is asymmetric keys: wallet-api
 signs with a private key and publishes a JWKS, and this service only holds the
 public key.
 
-**In-memory read model (for now).** Lost on restart and not shared between
-replicas. It sits behind `ActivityRepository`, so DynamoDB (the planned store)
-replaces it without touching the use cases. Because the model is rebuilt from
-events, a new store can be filled by replaying them.
+**DynamoDB, designed from the access pattern.** The only question the service
+asks is "this user's latest activity", so the table is built for exactly that:
+
+| Key | Value | Why |
+|-----|-------|-----|
+| Partition key `ownerId` | the user id | a user's whole feed is one `Query`, never a `Scan` |
+| Sort key `sortKey` | `2026-12-01T19:13:49.145959300Z#<entryId>` | items stay sorted by time; `ScanIndexForward=false` returns newest first; the id breaks ties |
+
+Two details matter. The timestamp in the sort key has a **fixed width** (nine
+fractional digits): `Instant.toString()` drops trailing zeros, and as text
+`10:00:00.5Z` sorts *before* `10:00:00Z`. A test pins this. And amounts are
+stored as **strings**: DynamoDB numbers drop trailing zeros (`250.50` would come
+back as `250.5`).
+
+Deduplication is a `PutItem` with `attribute_not_exists`: a redelivered event
+produces the same key, and DynamoDB rejects it atomically even when two consumers
+race. The repository was in memory in the first version; swapping it touched
+only the adapter and the wiring, not the use cases. Because the read model is
+derived from events, a new store can be filled by replaying them. In AWS the table
+belongs to infrastructure code; the service only creates it when
+`ACTIVITY_CREATE_TABLE=true` (local runs and tests).
 
 **Live feed is per instance.** The SSE stream only sees events consumed by the
 instance the user is connected to. With several replicas on one queue, a user
@@ -187,7 +207,8 @@ and local runs.
 | Use cases    | Idempotent recording, newest-first queries, per-user isolation | Reactor `StepVerifier`, in-memory ports |
 | Parsing      | EventBridge envelope, unknown types ignored, malformed rejected | JUnit 5                |
 | Architecture | Domain is plain Java; application is free of Spring/AWS/Jackson | ArchUnit               |
-| Integration  | SQS → feed, duplicates, messages deleted, SSE, JWT checks, validation | Testcontainers LocalStack, WebTestClient |
+| DynamoDB     | Round trip, conditional-write dedupe under concurrency, newest-first order, fixed-width sort key | Testcontainers LocalStack |
+| Integration  | SQS → DynamoDB → feed, duplicates, messages deleted, SSE, JWT checks, validation | Testcontainers LocalStack, WebTestClient |
 
 ```bash
 ./mvnw test     # fast: unit + architecture tests (no Docker)
@@ -201,6 +222,8 @@ and local runs.
 | `JWT_SECRET`         | none (required) | Same secret wallet-api signs with; at least 32 characters |
 | `JWT_ISSUER`         | `wallet-api`   | Expected `iss` claim |
 | `ACTIVITY_QUEUE_URL` | none (required) | SQS queue subscribed to wallet-api's bus |
+| `ACTIVITY_TABLE_NAME` | `wallet-activity` | DynamoDB table of the read model |
+| `ACTIVITY_CREATE_TABLE` | `false` | Create the table at startup; local runs and tests only |
 | `AWS_REGION`, `AWS_ENDPOINT_URL` | SDK defaults | Set the endpoint only for an emulator such as LocalStack |
 
 AWS credentials come from the SDK's default chain (environment, profile, or an
@@ -210,7 +233,7 @@ IAM role); they are never part of the application config. Health probes:
 ## Tech stack
 
 Java 25 · Spring Boot 4.2 (WebFlux, Security, Validation, Actuator) · Project
-Reactor · AWS SDK v2 (async SQS) · springdoc-openapi · JUnit 5 · AssertJ ·
+Reactor · AWS SDK v2 (async SQS and DynamoDB) · springdoc-openapi · JUnit 5 · AssertJ ·
 ArchUnit · Awaitility · Testcontainers (LocalStack) · Docker · GitHub Actions
 
 ## License
