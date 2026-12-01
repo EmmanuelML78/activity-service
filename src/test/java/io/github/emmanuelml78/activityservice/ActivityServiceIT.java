@@ -37,7 +37,7 @@ import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.QueueAttributeName;
 
 /**
- * The whole service against SQS on LocalStack: messages shaped exactly like the
+ * The whole service against SQS and DynamoDB on LocalStack: messages shaped exactly like the
  * ones EventBridge delivers from wallet-api go in, and the HTTP API is checked
  * with real JWTs.
  *
@@ -47,14 +47,16 @@ import software.amazon.awssdk.services.sqs.model.QueueAttributeName;
         webEnvironment = WebEnvironment.RANDOM_PORT,
         properties = {
                 "activity.security.jwt.secret=" + ActivityServiceIT.SECRET,
-                "activity.sqs.wait-time=1s"
+                "activity.sqs.wait-time=1s",
+                "activity.dynamodb.create-table=true"
         })
 class ActivityServiceIT {
 
     static final String SECRET = "integration-test-secret-0123456789abcdef";
 
     private static final LocalStackContainer LOCALSTACK =
-            new LocalStackContainer(DockerImageName.parse("localstack/localstack:4.14.0")).withServices("sqs");
+            new LocalStackContainer(DockerImageName.parse("localstack/localstack:4.14.0"))
+                    .withServices("sqs", "dynamodb");
 
     private static final SqsClient SQS;
     private static final String QUEUE_URL;
@@ -76,8 +78,8 @@ class ActivityServiceIT {
         System.setProperty("aws.accessKeyId", LOCALSTACK.getAccessKey());
         System.setProperty("aws.secretAccessKey", LOCALSTACK.getSecretKey());
         registry.add("activity.sqs.queue-url", () -> QUEUE_URL);
-        registry.add("activity.sqs.region", LOCALSTACK::getRegion);
-        registry.add("activity.sqs.endpoint", () -> LOCALSTACK.getEndpoint().toString());
+        registry.add("activity.aws.region", LOCALSTACK::getRegion);
+        registry.add("activity.aws.endpoint", () -> LOCALSTACK.getEndpoint().toString());
     }
 
     @LocalServerPort

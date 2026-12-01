@@ -15,14 +15,19 @@ activity:
       # Required. Must be the same secret wallet-api signs its tokens with.
       secret: ${JWT_SECRET:}
       issuer: ${JWT_ISSUER:wallet-api}
+  aws:
+    # Optional. Empty means the AWS SDK defaults (AWS_REGION, real endpoints).
+    region: ${AWS_REGION:}
+    endpoint: ${AWS_ENDPOINT_URL:}
   sqs:
     listener-enabled: true
     # Required. The queue that receives wallet-api's events from EventBridge.
     queue-url: ${ACTIVITY_QUEUE_URL:}
-    # Optional. Empty means the AWS SDK defaults (AWS_REGION, real endpoints).
-    region: ${AWS_REGION:}
-    endpoint: ${AWS_ENDPOINT_URL:}
     wait-time: 20s
+  dynamodb:
+    table-name: ${ACTIVITY_TABLE_NAME:wallet-activity}
+    # Local runs and tests only: in AWS the table is created by infrastructure code.
+    create-table: ${ACTIVITY_CREATE_TABLE:false}
 
 management:
   endpoints:
