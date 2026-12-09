@@ -3,7 +3,16 @@ package io.github.emmanuelml78.activityservice;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
+import com.nimbusds.jose.JOSEException;
+import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jose.jwk.RSAKey;
+import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
+import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.InetSocketAddress;
 import io.micrometer.registry.otlp.OtlpMeterRegistry;
 import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
@@ -29,6 +38,7 @@ import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
+import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm;
 import org.springframework.security.oauth2.jwt.JwsHeader;
 import org.springframework.security.oauth2.jwt.JwtClaimsSet;
 import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
@@ -56,7 +66,6 @@ import software.amazon.awssdk.services.sqs.model.QueueAttributeName;
 @SpringBootTest(
         webEnvironment = WebEnvironment.RANDOM_PORT,
         properties = {
-                "activity.security.jwt.secret=" + ActivityServiceIT.SECRET,
                 "activity.sqs.wait-time=1s",
                 "activity.dynamodb.create-table=true"
         })
@@ -73,7 +82,12 @@ class ActivityServiceIT {
         }
     }
 
-    static final String SECRET = "integration-test-secret-0123456789abcdef";
+    /** Stands in for wallet-api's signing key; only its public half is published. */
+    private static final RSAKey WALLET_API_KEY = rsaKey();
+    /** A key nobody trusts: tokens signed with it must be rejected. */
+    private static final RSAKey UNKNOWN_KEY = rsaKey();
+    /** Serves WALLET_API_KEY as a JWKS, like wallet-api's /.well-known/jwks.json. */
+    private static final HttpServer JWKS_SERVER = jwksServer();
 
     private static final LocalStackContainer LOCALSTACK =
             new LocalStackContainer(DockerImageName.parse("localstack/localstack:4.14.0"))
@@ -101,6 +115,33 @@ class ActivityServiceIT {
         registry.add("activity.sqs.queue-url", () -> QUEUE_URL);
         registry.add("activity.aws.region", LOCALSTACK::getRegion);
         registry.add("activity.aws.endpoint", () -> LOCALSTACK.getEndpoint().toString());
+        registry.add("activity.security.jwt.jwk-set-uri",
+                () -> "http://localhost:" + JWKS_SERVER.getAddress().getPort() + "/.well-known/jwks.json");
+    }
+
+    private static RSAKey rsaKey() {
+        try {
+            return new RSAKeyGenerator(2048).keyIDFromThumbprint(true).generate();
+        } catch (JOSEException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static HttpServer jwksServer() {
+        try {
+            HttpServer server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+            byte[] jwks = new JWKSet(WALLET_API_KEY.toPublicJWK()).toString().getBytes(StandardCharsets.UTF_8);
+            server.createContext("/.well-known/jwks.json", exchange -> {
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, jwks.length);
+                exchange.getResponseBody().write(jwks);
+                exchange.close();
+            });
+            server.start();
+            return server;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     @LocalServerPort
@@ -164,7 +205,7 @@ class ActivityServiceIT {
     @Test
     void streamsNewActivityAsServerSentEvents() {
         Flux<ServerSentEvent<String>> stream = http.get().uri("/api/activity/stream")
-                .header("Authorization", "Bearer " + tokenFor(alice, SECRET, "wallet-api"))
+                .header("Authorization", "Bearer " + tokenFor(alice, WALLET_API_KEY, "wallet-api"))
                 .accept(MediaType.TEXT_EVENT_STREAM)
                 .exchange()
                 .expectStatus().isOk()
@@ -225,17 +266,21 @@ class ActivityServiceIT {
     void requiresAValidTokenFromWalletApi() {
         http.get().uri("/api/activity").exchange().expectStatus().isUnauthorized();
         http.get().uri("/api/activity")
-                .header("Authorization", "Bearer " + tokenFor(alice, "some-other-secret-0123456789abcdefgh", "wallet-api"))
+                .header("Authorization", "Bearer " + tokenFor(alice, UNKNOWN_KEY, "wallet-api"))
                 .exchange().expectStatus().isUnauthorized();
         http.get().uri("/api/activity")
-                .header("Authorization", "Bearer " + tokenFor(alice, SECRET, "someone-else"))
+                .header("Authorization", "Bearer " + tokenFor(alice, WALLET_API_KEY, "someone-else"))
+                .exchange().expectStatus().isUnauthorized();
+        // The old shared-secret tokens are no longer accepted.
+        http.get().uri("/api/activity")
+                .header("Authorization", "Bearer " + hs256TokenFor(alice))
                 .exchange().expectStatus().isUnauthorized();
     }
 
     @Test
     void rejectsALimitOutOfRange() {
         http.get().uri("/api/activity?limit=500")
-                .header("Authorization", "Bearer " + tokenFor(alice, SECRET, "wallet-api"))
+                .header("Authorization", "Bearer " + tokenFor(alice, WALLET_API_KEY, "wallet-api"))
                 .exchange()
                 .expectStatus().isBadRequest()
                 .expectHeader().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON);
@@ -245,7 +290,7 @@ class ActivityServiceIT {
 
     private List<Map<String, Object>> activityOf(UUID owner) {
         return http.get().uri("/api/activity")
-                .header("Authorization", "Bearer " + tokenFor(owner, SECRET, "wallet-api"))
+                .header("Authorization", "Bearer " + tokenFor(owner, WALLET_API_KEY, "wallet-api"))
                 .exchange()
                 .expectStatus().isOk()
                 .expectBody(new ParameterizedTypeReference<List<Map<String, Object>>>() { })
@@ -272,14 +317,24 @@ class ActivityServiceIT {
                 + Integer.parseInt(attributes.get(QueueAttributeName.APPROXIMATE_NUMBER_OF_MESSAGES_NOT_VISIBLE));
     }
 
-    /** Signs a token the way wallet-api does: HS256, issuer and the user id as subject. */
-    private static String tokenFor(UUID userId, String secret, String issuer) {
-        NimbusJwtEncoder encoder = new NimbusJwtEncoder(new ImmutableSecret<>(secret.getBytes(StandardCharsets.UTF_8)));
+    /** Signs a token the way wallet-api does: RS256 with a key id, issuer and the user id as subject. */
+    private static String tokenFor(UUID userId, RSAKey key, String issuer) {
+        NimbusJwtEncoder encoder = new NimbusJwtEncoder(new ImmutableJWKSet<>(new JWKSet(key)));
+        return encoder.encode(JwtEncoderParameters.from(JwsHeader.with(SignatureAlgorithm.RS256).build(),
+                claims(userId, issuer))).getTokenValue();
+    }
+
+    private static String hs256TokenFor(UUID userId) {
+        NimbusJwtEncoder encoder = new NimbusJwtEncoder(new ImmutableSecret<>(
+                "integration-test-secret-0123456789abcdef".getBytes(StandardCharsets.UTF_8)));
+        return encoder.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(),
+                claims(userId, "wallet-api"))).getTokenValue();
+    }
+
+    private static JwtClaimsSet claims(UUID userId, String issuer) {
         Instant now = Instant.now();
-        JwtClaimsSet claims = JwtClaimsSet.builder().issuer(issuer).issuedAt(now).expiresAt(now.plusSeconds(300))
+        return JwtClaimsSet.builder().issuer(issuer).issuedAt(now).expiresAt(now.plusSeconds(300))
                 .subject(userId.toString()).build();
-        return encoder.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(), claims))
-                .getTokenValue();
     }
 
     /** The JSON EventBridge puts in the queue for a wallet-api MoneyDeposited event. */

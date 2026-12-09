@@ -1,19 +1,18 @@
 package io.github.emmanuelml78.activityservice.shared.infrastructure.security;
 
 import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.Size;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
 
 /**
- * How to verify the JWTs issued by wallet-api: the same HMAC secret and issuer.
- * The service refuses to start without a secret of at least 32 bytes.
+ * How to verify the JWTs issued by wallet-api: its public keys, published as a
+ * JWKS, and the expected issuer. The service holds no secret, so it can verify
+ * tokens but never create one. It refuses to start without the JWKS URL.
  */
 @Validated
 @ConfigurationProperties("activity.security.jwt")
 public record JwtProperties(
-        @NotBlank(message = "is required: set the JWT_SECRET environment variable")
-        @Size(min = 32, message = "must be at least 32 characters")
-        String secret,
+        @NotBlank(message = "is required: set JWT_JWK_SET_URI to wallet-api's /.well-known/jwks.json")
+        String jwkSetUri,
         @NotBlank String issuer) {
 }
