@@ -3,8 +3,8 @@
 activity:
   security:
     jwt:
-      # Same development secret as wallet-api's "local" profile.
-      secret: local-development-secret-change-me-0123456789
+      # wallet-api running locally (its "local" profile), which publishes its public key here.
+      jwk-set-uri: http://localhost:8080/.well-known/jwks.json
   aws:
     region: us-east-1
     endpoint: http://localhost:4566

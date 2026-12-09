@@ -57,7 +57,8 @@ OUTBOX_RELAY_ENABLED=true AWS_ENDPOINT_URL=http://localhost:4566 AWS_REGION=us-e
 ```
 
 Then this service. The `local` profile points at that LocalStack, creates the
-DynamoDB table if it is missing, and uses the same development JWT secret:
+DynamoDB table if it is missing, and verifies tokens with the public key that the
+running wallet-api publishes at `http://localhost:8080/.well-known/jwks.json`:
 
 ```bash
 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test ./mvnw spring-boot:run -Dspring-boot.run.profiles=local
@@ -187,11 +188,15 @@ OpenTelemetry starter would also push metrics over OTLP; that is turned off,
 because Prometheus pulls them. Queue depth and age of the oldest message are
 CloudWatch metrics of the SQS queue itself, so the service does not duplicate them.
 
-**Shared HS256 secret (known limitation).** Tokens are verified with the same
-HMAC secret and issuer that wallet-api signs with. With two services, every
-verifier can also *mint* tokens. The next step is asymmetric keys: wallet-api
-signs with a private key and publishes a JWKS, and this service only holds the
-public key.
+**It verifies tokens, and cannot create them.** wallet-api signs with an RSA
+private key (RS256) and publishes the public half as a JWKS. This service only
+knows that URL. A shared HMAC secret would let any verifier mint tokens too, so a
+leak here would compromise wallet-api; with a public key there is nothing here
+worth stealing.
+- The JWKS is fetched on first use and cached.
+- A token with an unknown key id triggers a refetch, so a key rotated on
+  wallet-api is picked up without restarting this service.
+- Only RS256 is accepted.
 
 **DynamoDB, designed from the access pattern.** The only question the service
 asks is "this user's latest activity", so the table is built for exactly that:
@@ -237,7 +242,7 @@ and local runs.
 | Parsing      | EventBridge envelope, unknown types ignored, malformed rejected | JUnit 5                |
 | Architecture | Domain is plain Java; application is free of Spring/AWS/Jackson | ArchUnit               |
 | DynamoDB     | Round trip, conditional-write dedupe under concurrency, newest-first order, fixed-width sort key | Testcontainers LocalStack |
-| Integration  | SQS → DynamoDB → feed, duplicates, messages deleted, SSE, JWT checks, validation, trace continued from the event, metrics by outcome on the management port only | Testcontainers LocalStack, WebTestClient, in-memory span exporter |
+| Integration  | SQS → DynamoDB → feed, duplicates, messages deleted, SSE, JWT checks against a JWKS (unknown key, wrong issuer, old HS256 token rejected), validation, trace continued from the event, metrics by outcome on the management port only | Testcontainers LocalStack, WebTestClient, in-memory span exporter |
 
 ```bash
 ./mvnw test     # fast: unit + architecture tests (no Docker)
@@ -248,7 +253,7 @@ and local runs.
 
 | Variable             | Default        | Notes |
 |----------------------|----------------|-------|
-| `JWT_SECRET`         | none (required) | Same secret wallet-api signs with; at least 32 characters |
+| `JWT_JWK_SET_URI`    | none (required) | wallet-api's public keys, e.g. `http://wallet-api:8080/.well-known/jwks.json` |
 | `JWT_ISSUER`         | `wallet-api`   | Expected `iss` claim |
 | `ACTIVITY_QUEUE_URL` | none (required) | SQS queue subscribed to wallet-api's bus |
 | `ACTIVITY_TABLE_NAME` | `wallet-activity` | DynamoDB table of the read model |

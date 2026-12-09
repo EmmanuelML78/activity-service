@@ -12,8 +12,8 @@ spring:
 activity:
   security:
     jwt:
-      # Required. Must be the same secret wallet-api signs its tokens with.
-      secret: ${JWT_SECRET:}
+      # Required: wallet-api's public keys, e.g. http://wallet-api:8080/.well-known/jwks.json
+      jwk-set-uri: ${JWT_JWK_SET_URI:}
       issuer: ${JWT_ISSUER:wallet-api}
   aws:
     # Optional. Empty means the AWS SDK defaults (AWS_REGION, real endpoints).
