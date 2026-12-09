@@ -30,10 +30,19 @@ activity:
     create-table: ${ACTIVITY_CREATE_TABLE:false}
 
 management:
+  otlp:
+    metrics:
+      export:
+        # The OpenTelemetry starter also pushes metrics over OTLP by default. Metrics
+        # are pulled by Prometheus instead; OTLP carries traces only.
+        enabled: false
+  server:
+    # Actuator (health probes, metrics) on its own port, reachable only inside the cluster.
+    port: ${MANAGEMENT_PORT:8091}
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
   endpoint:
     health:
       probes:

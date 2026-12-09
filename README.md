@@ -19,6 +19,7 @@ each user their own activity feed, both as a list and **live over Server-Sent Ev
 - A message is deleted only after it is recorded; failures go back to the queue and end in a dead-letter queue.
 - Users only ever see their own activity: the owner comes from the JWT, never from the URL.
 - Each message is processed in a span that continues wallet-api's trace, so one OpenTelemetry trace covers both services.
+- Prometheus metrics count messages by outcome (processed, ignored, failed) and time them, on a management port clients never reach.
 - Hexagonal architecture enforced by ArchUnit, tested against SQS on LocalStack.
 
 ---
@@ -71,7 +72,9 @@ curl -N -H "Authorization: Bearer $TOKEN" localhost:8081/api/activity/stream # l
 
 To see one trace across both services in Jaeger (http://localhost:16686), start
 wallet-api's compose with `--profile observability` too, and run both services
-with the `tracing` profile added: `-Dspring-boot.run.profiles=local,tracing`.
+with the `tracing` profile added: `-Dspring-boot.run.profiles=local,tracing`. The
+same compose profile starts Prometheus (http://localhost:9090), which scrapes this
+service's management port, 8091.
 
 Docs: **http://localhost:8081/swagger-ui.html**. All tests: `./mvnw verify` (needs Docker).
 On Windows use `mvnw.cmd`.
@@ -171,6 +174,19 @@ the deposit and the entry it produced here as one trace. An event without
 recorded on the span and its trace id is logged, so a message stuck in the DLQ
 can be traced back to the request that caused it.
 
+**One observation, a span and a metric.** The message is processed inside a
+Micrometer `Observation` rather than a hand-made span. The tracing handler turns it
+into that consumer span, and the metrics handler into the timer
+`wallet_event_process_seconds`, tagged with `outcome` (`processed`, `ignored`,
+`failed`) and `error`. One piece of code, two views: the trace explains *one*
+message, the metric shows *all* of them, for example the failure rate
+`sum(rate(wallet_event_process_seconds_count{outcome="failed"}[5m]))`.
+Metrics are served on a separate **management port (8091)**, with the health
+probes, so they are reachable inside the cluster but never by clients. The
+OpenTelemetry starter would also push metrics over OTLP; that is turned off,
+because Prometheus pulls them. Queue depth and age of the oldest message are
+CloudWatch metrics of the SQS queue itself, so the service does not duplicate them.
+
 **Shared HS256 secret (known limitation).** Tokens are verified with the same
 HMAC secret and issuer that wallet-api signs with. With two services, every
 verifier can also *mint* tokens. The next step is asymmetric keys: wallet-api
@@ -221,7 +237,7 @@ and local runs.
 | Parsing      | EventBridge envelope, unknown types ignored, malformed rejected | JUnit 5                |
 | Architecture | Domain is plain Java; application is free of Spring/AWS/Jackson | ArchUnit               |
 | DynamoDB     | Round trip, conditional-write dedupe under concurrency, newest-first order, fixed-width sort key | Testcontainers LocalStack |
-| Integration  | SQS → DynamoDB → feed, duplicates, messages deleted, SSE, JWT checks, validation, trace continued from the event | Testcontainers LocalStack, WebTestClient, in-memory span exporter |
+| Integration  | SQS → DynamoDB → feed, duplicates, messages deleted, SSE, JWT checks, validation, trace continued from the event, metrics by outcome on the management port only | Testcontainers LocalStack, WebTestClient, in-memory span exporter |
 
 ```bash
 ./mvnw test     # fast: unit + architecture tests (no Docker)
@@ -239,15 +255,16 @@ and local runs.
 | `ACTIVITY_CREATE_TABLE` | `false` | Create the table at startup; local runs and tests only |
 | `AWS_REGION`, `AWS_ENDPOINT_URL` | SDK defaults | Set the endpoint only for an emulator such as LocalStack |
 | `MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT` | none (no export) | OTLP collector for traces, e.g. `http://jaeger:4318/v1/traces` |
+| `MANAGEMENT_PORT` | `8091` | Actuator: health probes and `/actuator/prometheus`. Must differ from the server port, or metrics become public |
 
 AWS credentials come from the SDK's default chain (environment, profile, or an
 IAM role); they are never part of the application config. Health probes:
-`/actuator/health/liveness` and `/actuator/health/readiness`.
+`/actuator/health/liveness` and `/actuator/health/readiness`, on the management port (8091).
 
 ## Tech stack
 
 Java 25 · Spring Boot 4.2 (WebFlux, Security, Validation, Actuator) · Project
-Reactor · AWS SDK v2 (async SQS and DynamoDB) · OpenTelemetry (Micrometer Tracing, OTLP) · springdoc-openapi · JUnit 5 · AssertJ ·
+Reactor · AWS SDK v2 (async SQS and DynamoDB) · OpenTelemetry (Micrometer Tracing, OTLP) · Micrometer + Prometheus · springdoc-openapi · JUnit 5 · AssertJ ·
 ArchUnit · Awaitility · Testcontainers (LocalStack) · Docker · GitHub Actions
 
 ## License
