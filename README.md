@@ -80,6 +80,8 @@ service's management port, 8091.
 Docs: **http://localhost:8081/swagger-ui.html**. All tests: `./mvnw verify` (needs Docker).
 On Windows use `mvnw.cmd`.
 
+To run it on Kubernetes next to wallet-api, see [k8s/README.md](k8s/README.md).
+
 ## API
 
 | Endpoint | Returns |
@@ -270,7 +272,7 @@ IAM role); they are never part of the application config. Health probes:
 
 Java 25 · Spring Boot 4.2 (WebFlux, Security, Validation, Actuator) · Project
 Reactor · AWS SDK v2 (async SQS and DynamoDB) · OpenTelemetry (Micrometer Tracing, OTLP) · Micrometer + Prometheus · springdoc-openapi · JUnit 5 · AssertJ ·
-ArchUnit · Awaitility · Testcontainers (LocalStack) · Docker · GitHub Actions
+ArchUnit · Awaitility · Testcontainers (LocalStack) · Docker · Kubernetes · GitHub Actions
 
 ## License
 
