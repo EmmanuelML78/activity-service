@@ -18,6 +18,7 @@ each user their own activity feed, both as a list and **live over Server-Sent Ev
 - DynamoDB table designed for its one access pattern: a user's feed, newest first, in a single `Query`.
 - A message is deleted only after it is recorded; failures go back to the queue and end in a dead-letter queue.
 - Users only ever see their own activity: the owner comes from the JWT, never from the URL.
+- Each message is processed in a span that continues wallet-api's trace, so one OpenTelemetry trace covers both services.
 - Hexagonal architecture enforced by ArchUnit, tested against SQS on LocalStack.
 
 ---
@@ -67,6 +68,10 @@ Get a token from wallet-api (`POST /api/auth/token`), make a deposit or a transf
 curl -H "Authorization: Bearer $TOKEN" localhost:8081/api/activity          # latest entries
 curl -N -H "Authorization: Bearer $TOKEN" localhost:8081/api/activity/stream # live, keep it open
 ```
+
+To see one trace across both services in Jaeger (http://localhost:16686), start
+wallet-api's compose with `--profile observability` too, and run both services
+with the `tracing` profile added: `-Dspring-boot.run.profiles=local,tracing`.
 
 Docs: **http://localhost:8081/swagger-ui.html**. All tests: `./mvnw verify` (needs Docker).
 On Windows use `mvnw.cmd`.
@@ -158,6 +163,14 @@ does not.
 there is nothing to tamper with: the feed belongs to the JWT subject. That is why
 wallet-api's events carry `ownerId` / `sourceOwnerId` / `targetOwnerId`.
 
+**One trace across services, carried by the event.** wallet-api stores the
+request's W3C `traceparent` in each event. The listener extracts it and processes
+the message in a `CONSUMER` span that is a child of that request, so Jaeger shows
+the deposit and the entry it produced here as one trace. An event without
+`traceparent` starts a new trace; tracing never blocks a message. A failure is
+recorded on the span and its trace id is logged, so a message stuck in the DLQ
+can be traced back to the request that caused it.
+
 **Shared HS256 secret (known limitation).** Tokens are verified with the same
 HMAC secret and issuer that wallet-api signs with. With two services, every
 verifier can also *mint* tokens. The next step is asymmetric keys: wallet-api
@@ -208,7 +221,7 @@ and local runs.
 | Parsing      | EventBridge envelope, unknown types ignored, malformed rejected | JUnit 5                |
 | Architecture | Domain is plain Java; application is free of Spring/AWS/Jackson | ArchUnit               |
 | DynamoDB     | Round trip, conditional-write dedupe under concurrency, newest-first order, fixed-width sort key | Testcontainers LocalStack |
-| Integration  | SQS → DynamoDB → feed, duplicates, messages deleted, SSE, JWT checks, validation | Testcontainers LocalStack, WebTestClient |
+| Integration  | SQS → DynamoDB → feed, duplicates, messages deleted, SSE, JWT checks, validation, trace continued from the event | Testcontainers LocalStack, WebTestClient, in-memory span exporter |
 
 ```bash
 ./mvnw test     # fast: unit + architecture tests (no Docker)
@@ -225,6 +238,7 @@ and local runs.
 | `ACTIVITY_TABLE_NAME` | `wallet-activity` | DynamoDB table of the read model |
 | `ACTIVITY_CREATE_TABLE` | `false` | Create the table at startup; local runs and tests only |
 | `AWS_REGION`, `AWS_ENDPOINT_URL` | SDK defaults | Set the endpoint only for an emulator such as LocalStack |
+| `MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT` | none (no export) | OTLP collector for traces, e.g. `http://jaeger:4318/v1/traces` |
 
 AWS credentials come from the SDK's default chain (environment, profile, or an
 IAM role); they are never part of the application config. Health probes:
@@ -233,7 +247,7 @@ IAM role); they are never part of the application config. Health probes:
 ## Tech stack
 
 Java 25 · Spring Boot 4.2 (WebFlux, Security, Validation, Actuator) · Project
-Reactor · AWS SDK v2 (async SQS and DynamoDB) · springdoc-openapi · JUnit 5 · AssertJ ·
+Reactor · AWS SDK v2 (async SQS and DynamoDB) · OpenTelemetry (Micrometer Tracing, OTLP) · springdoc-openapi · JUnit 5 · AssertJ ·
 ArchUnit · Awaitility · Testcontainers (LocalStack) · Docker · GitHub Actions
 
 ## License

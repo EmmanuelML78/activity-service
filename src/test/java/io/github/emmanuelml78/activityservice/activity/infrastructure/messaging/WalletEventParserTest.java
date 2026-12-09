@@ -78,4 +78,20 @@ class WalletEventParserTest {
                  "time":"2026-12-01T10:00:00Z","region":"us-east-1","resources":[],"detail":%s}"""
                 .formatted(UUID.randomUUID(), detailType, detail);
     }
+
+    @Test
+    void readsTheTraceparentWalletApiRecorded() {
+        String traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        String body = """
+                {"detail-type":"MoneyDeposited","detail":{"eventId":"x","traceparent":"%s"}}""".formatted(traceparent);
+
+        assertThat(parser.traceContext(body)).containsExactly(java.util.Map.entry("traceparent", traceparent));
+    }
+
+    @Test
+    void anEventWithoutTraceparentOrNotJsonHasNoTraceContext() {
+        assertThat(parser.traceContext("""
+                {"detail-type":"MoneyDeposited","detail":{"eventId":"x"}}""")).isEmpty();
+        assertThat(parser.traceContext("not json")).isEmpty();
+    }
 }
