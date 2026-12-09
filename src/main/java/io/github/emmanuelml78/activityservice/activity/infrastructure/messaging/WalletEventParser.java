@@ -5,6 +5,7 @@ import io.github.emmanuelml78.activityservice.activity.domain.MoneyTransferred;
 import io.github.emmanuelml78.activityservice.activity.domain.WalletEvent;
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import tools.jackson.core.JacksonException;
@@ -45,6 +46,19 @@ class WalletEventParser {
                     amount(detail), text(detail, "currency"), instant(detail)));
             default -> Optional.empty();
         };
+    }
+
+    /**
+     * The W3C trace context wallet-api recorded with the event, as propagation
+     * headers ({@code traceparent}), or an empty map when there is none.
+     */
+    Map<String, String> traceContext(String body) {
+        try {
+            String traceparent = json.readTree(body).path("detail").path("traceparent").asString("");
+            return traceparent.isBlank() ? Map.of() : Map.of("traceparent", traceparent);
+        } catch (JacksonException e) {
+            return Map.of(); // parse() rejects the message; tracing never blocks it.
+        }
     }
 
     private static String text(JsonNode node, String field) {

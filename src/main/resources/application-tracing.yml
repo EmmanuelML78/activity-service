@@ -1,0 +1,12 @@
+# Sends traces to the Jaeger in wallet-api's compose ("docker compose --profile observability up -d").
+# Combine with another profile: -Dspring-boot.run.profiles=local,tracing
+management:
+  tracing:
+    sampling:
+      # Every request, for local exploration. The default (0.1) suits production.
+      probability: 1.0
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          endpoint: http://localhost:4318/v1/traces

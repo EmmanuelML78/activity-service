@@ -1,7 +1,10 @@
 package io.github.emmanuelml78.activityservice.activity.infrastructure.messaging;
 
 import io.github.emmanuelml78.activityservice.activity.application.port.in.RecordActivityUseCase;
+import io.micrometer.tracing.Span;
+import io.micrometer.tracing.propagation.Propagator;
 import java.time.Duration;
+import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
@@ -22,6 +25,10 @@ import software.amazon.awssdk.services.sqs.model.ReceiveMessageResponse;
  * timeout and, after a few failed attempts, the queue's redrive policy moves it
  * to a dead-letter queue. Delivery is therefore at-least-once, which the use case
  * absorbs by being idempotent.
+ *
+ * <p>Each message is processed in a consumer span that continues the trace
+ * wallet-api recorded with the event, so a deposit and its activity entry show up
+ * as one trace across both services.
  */
 class SqsWalletEventListener implements SmartLifecycle {
 
@@ -35,15 +42,17 @@ class SqsWalletEventListener implements SmartLifecycle {
     private final WalletEventParser parser;
     private final RecordActivityUseCase recordActivity;
     private final SqsProperties properties;
+    private final Propagator propagator;
 
     private volatile Disposable subscription;
 
     SqsWalletEventListener(SqsAsyncClient sqs, WalletEventParser parser, RecordActivityUseCase recordActivity,
-                           SqsProperties properties) {
+                           SqsProperties properties, Propagator propagator) {
         this.sqs = sqs;
         this.parser = parser;
         this.recordActivity = recordActivity;
         this.properties = properties;
+        this.propagator = propagator;
     }
 
     @Override
@@ -82,6 +91,13 @@ class SqsWalletEventListener implements SmartLifecycle {
     }
 
     private Flux<Void> handle(Message message) {
+        // Without a traceparent, extract() starts a new trace instead of continuing one.
+        Span span = propagator.extract(parser.traceContext(message.body()), Map::get)
+                .name("process wallet-event")
+                .kind(Span.Kind.CONSUMER)
+                .tag("messaging.system", "aws_sqs")
+                .tag("messaging.message.id", message.messageId())
+                .start();
         return Mono.defer(() -> parser.parse(message.body())
                         .map(recordActivity::record)
                         .orElseGet(() -> {
@@ -90,10 +106,12 @@ class SqsWalletEventListener implements SmartLifecycle {
                         }))
                 .then(Mono.defer(() -> delete(message)))
                 .onErrorResume(error -> {
-                    log.warn("Could not process message {}; it will be redelivered: {}", message.messageId(),
-                            error.toString());
+                    span.error(error);
+                    log.warn("Could not process message {} (trace {}); it will be redelivered: {}",
+                            message.messageId(), span.context().traceId(), error.toString());
                     return Mono.empty();
                 })
+                .doFinally(signal -> span.end())
                 .flux();
     }
 

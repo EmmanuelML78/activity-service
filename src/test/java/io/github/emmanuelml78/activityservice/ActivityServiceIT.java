@@ -4,17 +4,24 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
+import io.opentelemetry.api.trace.SpanKind;
+import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.micrometer.tracing.test.autoconfigure.AutoConfigureTracing;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
+import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Bean;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
@@ -50,7 +57,17 @@ import software.amazon.awssdk.services.sqs.model.QueueAttributeName;
                 "activity.sqs.wait-time=1s",
                 "activity.dynamodb.create-table=true"
         })
+@AutoConfigureTracing
 class ActivityServiceIT {
+
+    /** Keeps finished spans in memory so tests can look at them. */
+    @TestConfiguration
+    static class Spans {
+        @Bean
+        InMemorySpanExporter inMemorySpanExporter() {
+            return InMemorySpanExporter.create();
+        }
+    }
 
     static final String SECRET = "integration-test-secret-0123456789abcdef";
 
@@ -86,6 +103,9 @@ class ActivityServiceIT {
     int port;
 
     WebTestClient http;
+
+    @Autowired
+    InMemorySpanExporter spans;
 
     private final UUID alice = UUID.randomUUID();
     private final UUID bob = UUID.randomUUID();
@@ -151,6 +171,24 @@ class ActivityServiceIT {
     }
 
     @Test
+    void continuesTheTraceWalletApiStartedForTheEvent() {
+        String traceId = UUID.randomUUID().toString().replace("-", "");
+        String parentSpanId = "%016x".formatted(ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE));
+
+        send(deposit(UUID.randomUUID(), UUID.randomUUID(), alice, "5.00", "2026-12-01T10:00:00Z",
+                "00-" + traceId + "-" + parentSpanId + "-01"));
+
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertThat(spans.getFinishedSpanItems())
+                .filteredOn(span -> span.getTraceId().equals(traceId))
+                .singleElement()
+                .satisfies(span -> {
+                    assertThat(span.getParentSpanId()).isEqualTo(parentSpanId);
+                    assertThat(span.getKind()).isEqualTo(SpanKind.CONSUMER);
+                    assertThat(span.getName()).isEqualTo("process wallet-event");
+                }));
+    }
+
+    @Test
     void requiresAValidTokenFromWalletApi() {
         http.get().uri("/api/activity").exchange().expectStatus().isUnauthorized();
         http.get().uri("/api/activity")
@@ -210,6 +248,15 @@ class ActivityServiceIT {
                 {"eventId":"%s","eventType":"MoneyDeposited","occurredAt":"%s","depositId":"%s",
                  "walletId":"%s","ownerId":"%s","amount":"%s","currency":"COP"}"""
                 .formatted(eventId, at, UUID.randomUUID(), walletId, ownerId, amount));
+    }
+
+    /** A deposit recorded inside a wallet-api trace carries its W3C traceparent. */
+    private static String deposit(UUID eventId, UUID walletId, UUID ownerId, String amount, String at,
+                                  String traceparent) {
+        return envelope("MoneyDeposited", """
+                {"eventId":"%s","eventType":"MoneyDeposited","occurredAt":"%s","depositId":"%s",
+                 "walletId":"%s","ownerId":"%s","amount":"%s","currency":"COP","traceparent":"%s"}"""
+                .formatted(eventId, at, UUID.randomUUID(), walletId, ownerId, amount, traceparent));
     }
 
     private static String transfer(UUID eventId, UUID source, UUID target, UUID sourceOwner, UUID targetOwner,
