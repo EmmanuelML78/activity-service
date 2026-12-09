@@ -1,8 +1,10 @@
 package io.github.emmanuelml78.activityservice.activity.infrastructure.messaging;
 
 import io.github.emmanuelml78.activityservice.activity.application.port.in.RecordActivityUseCase;
-import io.micrometer.tracing.Span;
-import io.micrometer.tracing.propagation.Propagator;
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
+import io.micrometer.observation.transport.ReceiverContext;
+import io.micrometer.tracing.handler.TracingObservationHandler;
 import java.time.Duration;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -26,9 +28,11 @@ import software.amazon.awssdk.services.sqs.model.ReceiveMessageResponse;
  * to a dead-letter queue. Delivery is therefore at-least-once, which the use case
  * absorbs by being idempotent.
  *
- * <p>Each message is processed in a consumer span that continues the trace
- * wallet-api recorded with the event, so a deposit and its activity entry show up
- * as one trace across both services.
+ * <p>Each message is processed in one observation, which gives both a consumer
+ * span and a timer. The span continues the trace wallet-api recorded with the
+ * event, so a deposit and its activity entry show up as one trace across both
+ * services. The timer ({@code wallet.event.process}) counts messages by outcome
+ * ({@code processed}, {@code ignored}, {@code failed}) and measures how long they take.
  */
 class SqsWalletEventListener implements SmartLifecycle {
 
@@ -37,22 +41,23 @@ class SqsWalletEventListener implements SmartLifecycle {
     /** SQS returns at most 10 messages per receive call. */
     private static final int BATCH_SIZE = 10;
     private static final int CONCURRENCY = 10;
+    private static final String OUTCOME = "outcome";
 
     private final SqsAsyncClient sqs;
     private final WalletEventParser parser;
     private final RecordActivityUseCase recordActivity;
     private final SqsProperties properties;
-    private final Propagator propagator;
+    private final ObservationRegistry observations;
 
     private volatile Disposable subscription;
 
     SqsWalletEventListener(SqsAsyncClient sqs, WalletEventParser parser, RecordActivityUseCase recordActivity,
-                           SqsProperties properties, Propagator propagator) {
+                           SqsProperties properties, ObservationRegistry observations) {
         this.sqs = sqs;
         this.parser = parser;
         this.recordActivity = recordActivity;
         this.properties = properties;
-        this.propagator = propagator;
+        this.observations = observations;
     }
 
     @Override
@@ -91,28 +96,41 @@ class SqsWalletEventListener implements SmartLifecycle {
     }
 
     private Flux<Void> handle(Message message) {
-        // Without a traceparent, extract() starts a new trace instead of continuing one.
-        Span span = propagator.extract(parser.traceContext(message.body()), Map::get)
-                .name("process wallet-event")
-                .kind(Span.Kind.CONSUMER)
-                .tag("messaging.system", "aws_sqs")
-                .tag("messaging.message.id", message.messageId())
+        // The tracing handler continues the trace in the carrier; without a traceparent it starts a new one.
+        ReceiverContext<Map<String, String>> context = new ReceiverContext<>(Map::get);
+        context.setCarrier(parser.traceContext(message.body()));
+        Observation observation = Observation.createNotStarted("wallet.event.process", () -> context, observations)
+                .contextualName("process wallet-event")
+                .lowCardinalityKeyValue("messaging.system", "aws_sqs")
+                // Overwritten below; a default keeps the tag set identical if processing is cancelled early.
+                .lowCardinalityKeyValue(OUTCOME, "cancelled")
+                .highCardinalityKeyValue("messaging.message.id", message.messageId())
                 .start();
         return Mono.defer(() -> parser.parse(message.body())
-                        .map(recordActivity::record)
+                        .map(event -> {
+                            observation.lowCardinalityKeyValue(OUTCOME, "processed");
+                            return recordActivity.record(event);
+                        })
                         .orElseGet(() -> {
+                            observation.lowCardinalityKeyValue(OUTCOME, "ignored");
                             log.debug("Ignoring message {} with an unknown event type", message.messageId());
                             return Mono.empty();
                         }))
                 .then(Mono.defer(() -> delete(message)))
                 .onErrorResume(error -> {
-                    span.error(error);
+                    observation.lowCardinalityKeyValue(OUTCOME, "failed");
+                    observation.error(error);
                     log.warn("Could not process message {} (trace {}); it will be redelivered: {}",
-                            message.messageId(), span.context().traceId(), error.toString());
+                            message.messageId(), traceId(context), error.toString());
                     return Mono.empty();
                 })
-                .doFinally(signal -> span.end())
+                .doFinally(signal -> observation.stop())
                 .flux();
+    }
+
+    private static String traceId(Observation.Context context) {
+        TracingObservationHandler.TracingContext tracing = context.get(TracingObservationHandler.TracingContext.class);
+        return tracing == null || tracing.getSpan() == null ? "-" : tracing.getSpan().context().traceId();
     }
 
     private Mono<Void> delete(Message message) {

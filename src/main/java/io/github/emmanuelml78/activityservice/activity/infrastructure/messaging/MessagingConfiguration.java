@@ -2,7 +2,7 @@ package io.github.emmanuelml78.activityservice.activity.infrastructure.messaging
 
 import io.github.emmanuelml78.activityservice.activity.application.port.in.RecordActivityUseCase;
 import io.github.emmanuelml78.activityservice.shared.infrastructure.aws.AwsProperties;
-import io.micrometer.tracing.propagation.Propagator;
+import io.micrometer.observation.ObservationRegistry;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBooleanProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -24,7 +24,8 @@ class MessagingConfiguration {
     @Bean
     SqsWalletEventListener sqsWalletEventListener(SqsAsyncClient sqs, JsonMapper json,
                                                   RecordActivityUseCase recordActivity, SqsProperties properties,
-                                                  Propagator propagator) {
-        return new SqsWalletEventListener(sqs, new WalletEventParser(json), recordActivity, properties, propagator);
+                                                  ObservationRegistry observations) {
+        return new SqsWalletEventListener(sqs, new WalletEventParser(json), recordActivity, properties,
+                observations);
     }
 }

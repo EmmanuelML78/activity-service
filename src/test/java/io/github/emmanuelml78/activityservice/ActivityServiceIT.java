@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
+import io.micrometer.registry.otlp.OtlpMeterRegistry;
 import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
 import java.nio.charset.StandardCharsets;
@@ -16,10 +17,12 @@ import java.util.concurrent.ThreadLocalRandom;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.micrometer.metrics.test.autoconfigure.AutoConfigureMetrics;
 import org.springframework.boot.micrometer.tracing.test.autoconfigure.AutoConfigureTracing;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.web.server.LocalManagementPort;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Bean;
 import org.springframework.core.ParameterizedTypeReference;
@@ -58,6 +61,7 @@ import software.amazon.awssdk.services.sqs.model.QueueAttributeName;
                 "activity.dynamodb.create-table=true"
         })
 @AutoConfigureTracing
+@AutoConfigureMetrics
 class ActivityServiceIT {
 
     /** Keeps finished spans in memory so tests can look at them. */
@@ -102,10 +106,16 @@ class ActivityServiceIT {
     @LocalServerPort
     int port;
 
+    @LocalManagementPort
+    int managementPort;
+
     WebTestClient http;
 
     @Autowired
     InMemorySpanExporter spans;
+
+    @Autowired
+    org.springframework.context.ApplicationContext context;
 
     private final UUID alice = UUID.randomUUID();
     private final UUID bob = UUID.randomUUID();
@@ -189,6 +199,29 @@ class ActivityServiceIT {
     }
 
     @Test
+    void countsProcessedAndIgnoredEventsForPrometheus() {
+        send(deposit(UUID.randomUUID(), UUID.randomUUID(), alice, "3.00", "2026-12-01T10:00:00Z"));
+        send(envelope("WalletClosed", "{}"));
+
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertThat(scrapeMetrics())
+                .containsPattern("wallet_event_process_seconds_count\\{[^}]*outcome=\"processed\"[^}]*} [1-9]")
+                .containsPattern("wallet_event_process_seconds_count\\{[^}]*outcome=\"ignored\"[^}]*} [1-9]"));
+    }
+
+    @Test
+    void doesNotPushMetricsOverOtlp() {
+        // The OpenTelemetry starter brings an OTLP metrics registry; Prometheus pulls instead.
+        assertThat(context.getBeanNamesForType(OtlpMeterRegistry.class)).isEmpty();
+    }
+
+    @Test
+    void servesMetricsOnlyOnTheManagementPort() {
+        WebTestClient.bindToServer().baseUrl("http://localhost:" + port).build()
+                .get().uri("/actuator/prometheus").exchange()
+                .expectStatus().value(status -> assertThat(status).isNotEqualTo(200));
+    }
+
+    @Test
     void requiresAValidTokenFromWalletApi() {
         http.get().uri("/api/activity").exchange().expectStatus().isUnauthorized();
         http.get().uri("/api/activity")
@@ -218,6 +251,13 @@ class ActivityServiceIT {
                 .expectBody(new ParameterizedTypeReference<List<Map<String, Object>>>() { })
                 .returnResult()
                 .getResponseBody();
+    }
+
+    private String scrapeMetrics() {
+        return WebTestClient.bindToServer().baseUrl("http://localhost:" + managementPort).build()
+                .get().uri("/actuator/prometheus").exchange()
+                .expectStatus().isOk()
+                .expectBody(String.class).returnResult().getResponseBody();
     }
 
     private static void send(String body) {
