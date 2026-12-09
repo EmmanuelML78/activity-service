@@ -1,0 +1,85 @@
+# activity-service: a Deployment that runs the pod and a Service that gives it one
+# stable address inside the cluster.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: activity-service
+  labels:
+    app: activity-service
+spec:
+  # One replica, on purpose. SQS hands each message to one consumer, and the live
+  # feed (SSE) only sees what its own pod consumed: with two replicas, a user
+  # connected to pod A would miss events consumed by pod B. Scaling out needs a
+  # shared fan-out first (see the README, "Live feed is per instance").
+  replicas: 1
+  selector:
+    matchLabels:
+      app: activity-service
+  template:
+    metadata:
+      labels:
+        app: activity-service
+      # Common convention for Prometheus pod discovery: where to scrape metrics.
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8091"
+        prometheus.io/path: /actuator/prometheus
+    spec:
+      containers:
+        - name: api
+          # Locally built image (see k8s/README.md). IfNotPresent so the cluster
+          # uses the loaded image instead of pulling from a registry.
+          image: activity-service:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8081
+            # Actuator: probes and Prometheus metrics. Not in the Service below,
+            # so it is reachable inside the cluster only.
+            - name: management
+              containerPort: 8091
+          envFrom:
+            - configMapRef:
+                name: activity-service-config
+            - secretRef:
+                name: activity-service-aws
+
+          # startupProbe: room for the JVM to boot (up to 60s).
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: management
+            periodSeconds: 2
+            failureThreshold: 30
+          # livenessProbe: failing means the process is stuck -> restart the pod.
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: management
+            periodSeconds: 10
+          # readinessProbe: failing means "do not send me traffic right now".
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: management
+            periodSeconds: 5
+
+          resources:
+            requests:
+              cpu: 250m
+              memory: 384Mi
+            limits:
+              memory: 768Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: activity-service
+spec:
+  selector:
+    app: activity-service
+  ports:
+    - name: http
+      port: 8081
+      targetPort: http

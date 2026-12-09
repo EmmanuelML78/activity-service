@@ -1,0 +1,33 @@
+# Configuration for activity-service, split by sensitivity:
+# - ConfigMap: plain settings, safe to read.
+# - Secret: credentials. Values here are for a LOCAL cluster only.
+#
+# Local cluster: AWS is wallet-api's LocalStack container running on your machine
+# (docker compose --profile aws up -d in wallet-api), reached through
+# host.docker.internal. On AWS, drop AWS_ENDPOINT_URL and ACTIVITY_CREATE_TABLE,
+# use the real queue URL, and let the pod's IAM role (IRSA / EKS Pod Identity)
+# provide credentials instead of the Secret.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: activity-service-config
+data:
+  # wallet-api's Service in the same namespace: tokens are verified with its public keys.
+  JWT_JWK_SET_URI: http://wallet-api:8080/.well-known/jwks.json
+  AWS_REGION: us-east-1
+  AWS_ENDPOINT_URL: http://host.docker.internal:4566
+  ACTIVITY_QUEUE_URL: http://host.docker.internal:4566/000000000000/wallet-activity
+  ACTIVITY_TABLE_NAME: wallet-activity
+  # LocalStack only: in AWS the table is created by infrastructure code.
+  ACTIVITY_CREATE_TABLE: "true"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: activity-service-aws
+type: Opaque
+stringData:
+  # LocalStack accepts any credentials. Never put real AWS keys here.
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
